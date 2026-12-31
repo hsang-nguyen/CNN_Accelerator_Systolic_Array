@@ -45,8 +45,8 @@ def test_single_image(index=42):
     print(f"Sample #{index} / {total_samples} | Ground Truth: {lbl}\n")
     print(render_ascii_digit(img[0], label=f"MNIST Sample #{index}"))
 
-    # Load Model with 4x4 Systolic Array
-    model = QuantizedMNISTNet(array_size=4)
+    # Load Model with 8x8 Systolic Array
+    model = QuantizedMNISTNet(array_size=8)
 
     # Run inference through Tiling Engine
     pred_digit, confidences, metrics = model.forward(img, use_systolic_tiling=True)
@@ -62,7 +62,7 @@ def test_single_image(index=42):
     print(f"Prediction   : {pred_digit} [{status_str}] {bit_true_str}")
     print(f"Confidence   : {confidences[pred_digit] * 100:.1f}%")
     print(f"Ground Truth : {lbl}")
-    print(f"Tiles        : {metrics['total_tiles']} (4x4)")
+    print(f"Tiles        : {metrics['total_tiles']} (8x8)")
     print(f"Cycles       : {metrics['hw_cycles']:,} (~{metrics['hw_cycles']/50e3:.2f} ms @ 50MHz)")
     print(f"MACs         : {metrics['mac_ops']:,}")
     print("-" * 50 + "\n")

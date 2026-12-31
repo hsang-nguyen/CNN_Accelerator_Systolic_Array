@@ -5,6 +5,7 @@
 **/output_files/
 !synthesis_soc_de10/output_files/soc_top_de10.sof
 !synthesis_soc_de10/soc_top_de10.sof
+!synthesis_soc_de10_signaltap/output_files/soc_top_de10.sof
 !synthesis_soc_de2/soc_top_de2.sof
 *.done
 *.jdi
@@ -16,8 +17,11 @@
 
 # ModelSim simulation artifacts
 **/work/
+reports/lint_work/
 **/transcript
 *.wlf
+wlft*
+**/wlft*
 *.vcd
 modelsim.ini
 
@@ -32,15 +36,43 @@ __pycache__/
 *.py[cod]
 software_ref/data/
 
-# Local engineering reports
-BaoCao_*.md
+# Local engineering reports, slides, diagrams & study notes (keep local only)
 *.docx
 *.pdf
+*.zip
+*.pptx
+*.drawio
 danh_muc_tu_viet_tat.*
 Log.txt
 scratch/
-
-
+report_latex/
+report_latex_original_layout_backup/
+report_latex_school_template/
+report_pdf/
+reports/
+slides_defense/
+drawio_diagrams/
+portfolio/
+benchmark/
+figures/rtl_blocks/
+figures/unused_in_report/
+firmware/_backup_old/
+verification/report_waves/
+verification/transcript*.log
+synthesis_soc_de10/uart_logs/
+synthesis_soc_de10/c5_pin_model_dump.txt
+synthesis_soc_de10_signaltap/c5_pin_model_dump.txt
+synthesis_soc_de10_signaltap/*.log
+synthesis_soc_de10_signaltap/*.csv
+synthesis_soc_de10_signaltap/*.txt
+BO_30_CAU_HOI_BAO_VE.md
+ON_TAP_CORE_PHAN_BIEN.md
+DEFENSE_CHEATSHEET.md
+FPGA_BRINGUP_AND_DEBUG_GUIDE.md
+HUONG_DAN_DEMO_FPGA.md
+PROJECT_MAP.md
+export_all_diagrams.py
+package_report_latex_zips.py
 
 # OS & Editor temp
 .DS_Store

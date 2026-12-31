@@ -14,7 +14,7 @@ Exports matrix_a.hex, matrix_b.hex, golden_acc_int32.hex, golden_output_int8.hex
 import os
 import random
 
-def generate_test_vectors(array_size=4, k_dim=4, shift_bits=4, output_dir="./"):
+def generate_test_vectors(array_size=8, k_dim=8, shift_bits=4, output_dir="./"):
     random.seed(42)
     os.makedirs(output_dir, exist_ok=True)
 
@@ -106,4 +106,4 @@ def generate_test_vectors(array_size=4, k_dim=4, shift_bits=4, output_dir="./"):
 
 if __name__ == "__main__":
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    generate_test_vectors(array_size=4, k_dim=4, shift_bits=4, output_dir=current_dir)
+    generate_test_vectors(array_size=8, k_dim=8, shift_bits=4, output_dir=current_dir)

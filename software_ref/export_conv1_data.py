@@ -43,7 +43,7 @@ def main():
     relu_full = np.maximum(0, acc_full + b1[:, None])
     out_full = np.clip(np.right_shift(relu_full, shift_conv), 0, 127).astype(np.int8)
 
-    # Benchmark: 16 filters x 16 patches (16 tiles of 4x4, K=9)
+    # Benchmark: 16 filters x 16 patches (4 tiles of 8x8, K=9)
     # 4 filter groups (rows 0..3, 4..7, 8..11, 12..15)
     # 4 patch groups: let's select 16 patches from rows 7..10, cols 7..10 (active stroke region)
     # where stroke pixels of Digit 7 are prominent!

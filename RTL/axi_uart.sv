@@ -28,6 +28,7 @@ module axi_uart #(
     output logic [3:0]  hex_digit_1,
     output logic [7:0]  board_leds,
     output logic        rx_valid_flag,
+    input  logic [9:0]  sw,         // Slide switches SW[9:0] (SW[0]: 0=Pure SW, 1=HW Accel)
 
     // AXI4-Lite Write Address Channel
     input  logic [31:0] s_axi_awaddr,
@@ -338,7 +339,19 @@ module axi_uart #(
         end
     end
 
-    // 4. AXI4-Lite Read Logic
+    // 4. Slide Switch Synchronization (2-stage synchronizer to prevent metastability)
+    logic [9:0] sw_sync_0, sw_sync;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sw_sync_0 <= 10'd0;
+            sw_sync   <= 10'd0;
+        end else begin
+            sw_sync_0 <= sw;
+            sw_sync   <= sw_sync_0;
+        end
+    end
+
+    // 5. AXI4-Lite Read Logic
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             s_axi_arready <= 1'b0;
@@ -357,21 +370,25 @@ module axi_uart #(
                     s_axi_rvalid  <= 1'b1;
                     s_axi_rresp   <= 2'b00;
 
-                    case (s_axi_araddr[3:0])
-                        4'h0: begin
+                    case (s_axi_araddr[4:0])
+                        5'h00: begin
                             // Read RX byte and clear rx_valid
                             s_axi_rdata   <= {24'd0, rx_byte_buf};
                             rx_read_pulse <= 1'b1;
                         end
-                        4'h4: begin
-                            // Status: Bit 0 = TX Ready (!busy), Bit 1 = RX Valid
-                            s_axi_rdata <= {30'd0, rx_valid, ~tx_busy};
+                        5'h04: begin
+                            // Status: Bit 0 = TX Ready (!busy), Bit 1 = RX Valid, Bits [11:2] = SW[9:0]
+                            s_axi_rdata <= {20'd0, sw_sync, rx_valid, ~tx_busy};
                         end
-                        4'h8: begin
+                        5'h08: begin
                             s_axi_rdata <= {24'd0, reg_hex_1, reg_hex_0};
                         end
-                        4'hC: begin
+                        5'h0C: begin
                             s_axi_rdata <= {24'd0, reg_leds};
+                        end
+                        5'h10: begin
+                            // Dedicated Slide Switches Register: SW[9:0]
+                            s_axi_rdata <= {22'd0, sw_sync};
                         end
                         default: begin
                             s_axi_rdata <= 32'd0;

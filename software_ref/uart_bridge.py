@@ -11,7 +11,9 @@ Includes interactive GUI Digit Drawer (Tkinter) and batch evaluation.
 import os
 import sys
 import time
+import re
 import argparse
+import queue
 import threading
 import numpy as np
 
@@ -40,114 +42,125 @@ def list_serial_ports():
 
 
 class FPGAUartBridge:
-    def __init__(self, port=None, baudrate=115200, timeout=0.25, mock=False):
+    # Total time to wait for the board's reply to one image. Sending 787 bytes
+    # takes ~70 ms at 115200 baud; inference plus the reply text adds ~30 ms.
+    REPLY_TIMEOUT_S = 1.0
+
+    def __init__(self, port=None, baudrate=115200, timeout=0.1, mock=False):
         self.port_name = port
         self.baudrate = baudrate
-        self.timeout = timeout
-        self.mock = mock
+        self.timeout = timeout          # per-readline timeout
+        self.mock = mock                # only ever True when --mock is given
         self.ser = None
-        self.last_confs = None
+        self.lock = threading.Lock()    # GUI thread and worker thread share the port
+        self.last_confs = None          # PC reference model probabilities
         self.last_metrics = None
+        self.last_ref_pred = None       # PC reference model prediction
+        self.last_fpga = None           # dict parsed from the board reply, or None
 
-        # Preload Quantized INT8 model once for instant inference
+        # Host-side reference model (runs on the PC, NOT on the board)
         self.model = QuantizedMNISTNet(array_size=4)
 
-        if not self.mock and HAS_SERIAL:
-            if not self.port_name:
-                available = list_serial_ports()
-                if available:
-                    self.port_name = available[0][0]
-                    print(f"[*] Auto-detected serial port: {self.port_name} ({available[0][1]})")
-                else:
-                    print("[!] No active COM ports detected. Falling back to MOCK mode.")
-                    self.mock = True
+        if self.mock:
+            print("[*] MOCK mode: no board is used, all predictions come from the PC model.")
+            return
 
-        if not self.mock and HAS_SERIAL:
-            try:
-                self.ser = serial.Serial(self.port_name, baudrate=self.baudrate, timeout=self.timeout)
-                print(f"[+] Connected to FPGA on {self.port_name} @ {self.baudrate} baud.")
-            except Exception as e:
-                print(f"[!] Failed to open serial port '{self.port_name}': {e}")
-                print("[!] Switching to MOCK mode for offline emulation.")
-                self.mock = True
+        # Never fall back to mock silently: a demo must not show PC results as board results.
+        if not HAS_SERIAL:
+            raise RuntimeError("pyserial is not installed (pip install pyserial). Use --mock to run without a board.")
+        if not self.port_name:
+            available = list_serial_ports()
+            if not available:
+                raise RuntimeError("No COM port found. Connect the USB-UART adapter, or use --mock.")
+            self.port_name = available[0][0]
+            print(f"[*] Auto-detected serial port: {self.port_name} ({available[0][1]})")
+        try:
+            self.ser = serial.Serial(self.port_name, baudrate=self.baudrate, timeout=self.timeout)
+        except Exception as e:
+            raise RuntimeError(f"Cannot open serial port '{self.port_name}': {e}") from e
+        print(f"[+] Connected to FPGA on {self.port_name} @ {self.baudrate} baud.")
 
     def send_cmd(self, char):
-        """Send a single ASCII character command to the FPGA (e.g. '0'..'9', 'T', 'H')."""
+        """Send a single ASCII character command to the FPGA (e.g. '0'..'9', 'M')."""
         if self.mock:
             return f"[MOCK] Executed command '{char}'\n"
-        if self.ser and self.ser.is_open:
-            try:
+        if not (self.ser and self.ser.is_open):
+            return ""
+        try:
+            with self.lock:
                 self.ser.write(char.encode('ascii'))
                 self.ser.flush()
-                # Read brief response
                 lines = []
                 t_end = time.time() + 0.1
                 while time.time() < t_end:
                     line = self.ser.readline().decode('latin-1', errors='replace')
-                    if line:
-                        lines.append(line)
-                    else:
+                    if not line:
                         break
+                    lines.append(line)
                 return "".join(lines)
-            except Exception as e:
-                return f"[!] Error writing command '{char}': {e}\n"
-        return ""
+        except Exception as e:
+            return f"[!] Error writing command '{char}': {e}\n"
 
     def send_image(self, img_array_28x28):
-        """Send 28x28 INT8 image data (784 bytes) to FPGA."""
+        """
+        Send a 28x28 INT8 image to the board and return (board_prediction, uart_log).
+
+        board_prediction is None when the board did not answer with a
+        "Predicted Digit:" line in time. It is never replaced by the PC result.
+        self.last_fpga holds what the board reported: pred, conf (%), cycles, us.
+        """
         flat_data = img_array_28x28.flatten().astype(np.int8)
         raw_bytes = flat_data.tobytes()
 
-        # Compute Host PC Reference prediction for verification against on-chip FPGA result
+        # PC reference model, shown separately in the GUI and sent to the board for its log
         input_tensor = img_array_28x28 if img_array_28x28.ndim == 3 else img_array_28x28[np.newaxis, ...]
         ref_pred, confs, metrics = self.model.forward(input_tensor, use_systolic_tiling=False)
         conf_pct = min(99, max(1, int(confs[ref_pred] * 100)))
         self.last_confs = confs
         self.last_metrics = metrics
+        self.last_ref_pred = int(ref_pred)
+        self.last_fpga = None
 
         if self.mock:
-            # Emulate hardware execution
             time.sleep(0.015)
-            mock_log = (
-                f"\nImage received (784 B).\n"
-                f"Predicted Digit: {ref_pred} (Conf: {conf_pct}%)\n"
-                f"Cycles: {metrics['hw_cycles']:,} (~{metrics['hw_cycles']/50e3:.2f} ms @ 50MHz)\n"
-                f"Classification Complete\n"
-            )
-            return ref_pred, mock_log
+            return ref_pred, (f"[MOCK - no board] PC model prediction: {ref_pred} "
+                              f"(Conf: {conf_pct}%)\n")
 
-        # Real FPGA Hardware Transmission
-        # Transmission Protocol: 'I' header + PC Reference Digit + Confidence + 784-byte Tensor
-        # The FPGA receives this raw tensor, extracts 64 features on-chip, and executes
-        # 12 hardware systolic tiles (K=16) to independently compute its on-chip prediction.
+        # Protocol: 'I' + PC reference digit + PC confidence + 784 image bytes.
+        # The board extracts 64 features and classifies the image on its own.
         packet = b'I' + bytes([int(ref_pred), int(conf_pct)]) + raw_bytes
-
+        fpga = {}
+        lines = []
         try:
-            self.ser.reset_input_buffer()
-            self.ser.write(packet)
-            self.ser.flush()
+            with self.lock:
+                self.ser.reset_input_buffer()
+                self.ser.write(packet)
+                self.ser.flush()
 
-            # Capture response
-            start_time = time.time()
-            response_lines = []
-            pred_digit = ref_pred
-
-            while (time.time() - start_time) < self.timeout:
-                line = self.ser.readline().decode('latin-1', errors='replace')
-                if line:
-                    response_lines.append(line)
-                    if "Predicted Digit:" in line:
-                        try:
-                            pred_digit = int(line.split("Predicted Digit:")[1].split()[0])
-                        except Exception:
-                            pass
-                    if "Hardware-Software Co-Simulation SUCCESS" in line or "Classification Complete" in line:
-                        break
-
-            full_log = "".join(response_lines)
-            return pred_digit, full_log
+                t_end = time.time() + self.REPLY_TIMEOUT_S
+                while time.time() < t_end:
+                    line = self.ser.readline().decode('latin-1', errors='replace')
+                    if not line:
+                        continue
+                    lines.append(line)
+                    m = re.search(r"Predicted Digit:\s*(\d+)\s*\(Conf:\s*(\d+)%", line)
+                    if m:
+                        fpga["pred"] = int(m.group(1))
+                        fpga["conf"] = int(m.group(2))
+                    m = re.search(r"FPGA Latency:\s*(\d+)\s*cycles\s*\((\d+)\s*us", line)
+                    if m:
+                        fpga["cycles"] = int(m.group(1))
+                        fpga["us"] = int(m.group(2))
+                        break                      # last line of the board's reply
         except Exception as e:
-            return ref_pred, f"[!] Error transmitting packet: {e}\n"
+            return None, f"[!] Error talking to the board: {e}\n"
+
+        log = "".join(lines)
+        if "pred" not in fpga:
+            return None, (log + "\n[!] No prediction received from the board "
+                          f"within {self.REPLY_TIMEOUT_S:.1f} s.\n")
+        self.last_fpga = fpga
+        return fpga["pred"], log
 
     def monitor(self):
         """Stream continuous UART output from FPGA."""
@@ -202,7 +215,7 @@ def run_cli_test_single(bridge, index=42):
         status = "PASS" if pred_digit == true_label else "FAIL"
         print(f"Prediction : '{pred_digit}' [{status}]")
     else:
-        print("Prediction : None")
+        print("Prediction : NO REPLY FROM BOARD")
     print(f"Latency    : {dt_ms:.1f} ms\n")
 
 
@@ -213,6 +226,7 @@ def run_cli_batch(bridge, count=10):
     count = min(count, len(X_test))
 
     correct = 0
+    no_reply = 0
     latencies = []
 
     for i in range(count):
@@ -227,14 +241,19 @@ def run_cli_batch(bridge, count=10):
         is_corr = (pred == lbl)
         if is_corr:
             correct += 1
-        mark = "OK" if is_corr else "ERR"
-        print(f"[{i+1:02d}/{count:02d}] True: {lbl} | Pred: {pred} | Latency: {dt:5.1f} ms | [{mark}]")
+        if pred is None:
+            no_reply += 1
+        mark = "OK" if is_corr else ("NO REPLY" if pred is None else "ERR")
+        shown = "-" if pred is None else pred
+        print(f"[{i+1:02d}/{count:02d}] True: {lbl} | Board: {shown} | Latency: {dt:5.1f} ms | [{mark}]")
 
     acc = (correct / count) * 100
     avg_lat = np.mean(latencies)
     print("-" * 50)
     print(f"Evaluated   : {count}")
-    print(f"Accuracy    : {acc:.2f}% ({correct}/{count})")
+    print(f"Accuracy    : {acc:.2f}% ({correct}/{count})" + (" [MOCK: PC model, no board]" if bridge.mock else ""))
+    if no_reply:
+        print(f"[!] {no_reply} image(s) got no reply from the board (counted as wrong).")
     print(f"Avg Latency : {avg_lat:.2f} ms / image ({1000/avg_lat:.1f} FPS)\n")
 
 
@@ -260,6 +279,7 @@ def launch_gui_drawer(bridge):
     # State tracking for real-time streaming
     draw_event = threading.Event()
     shutdown_event = threading.Event()
+    results = queue.Queue()   # worker thread -> Tk thread (Tk is not thread-safe)
     auto_infer_var = tk.BooleanVar(value=True)
     is_drawing = False
     last_mouse_pos = [None, None]
@@ -382,20 +402,35 @@ def launch_gui_drawer(bridge):
                 bar_canvases[d].create_rectangle(0, 0, bar_width, 10, fill=color, outline="", tags="bar")
             bar_labels[d].config(text=f"{pct:2d}%", fg="#A6E3A1" if d == max_idx else "#6C7086")
 
-    def update_ui_result(pred, log, confs, dt_ms):
-        if pred is not None and np.max(pixels) > 0.05:
-            conf_val = (confs[pred] * 100) if (confs is not None and pred < len(confs)) else 95.0
-            lbl_digit.config(text=str(pred), fg="#A6E3A1")
-            lbl_conf.config(text=f"Confidence: {conf_val:4.1f}%")
-            lbl_state.config(text=f"⚡ FPGA HEX0 LATCHED: '{pred}'", fg="#00FF88")
-            lbl_latency.config(text=f"Roundtrip: {dt_ms:4.1f} ms | Compute: ~1.07 ms")
-            update_prob_bars(confs)
-            txt_log.delete("1.0", tk.END)
-            txt_log.insert(tk.END, log.strip() + "\n")
-        elif np.max(pixels) <= 0.05:
+    def update_ui_result(pred, log, confs, dt_ms, fpga, ref_pred):
+        if np.max(pixels) <= 0.05:
             lbl_digit.config(text="-", fg="#6C7086")
             lbl_conf.config(text="Confidence: -- %")
             lbl_state.config(text="Canvas Empty", fg="#6C7086")
+            return
+
+        # PC reference model: always labelled as PC, never as the board
+        update_prob_bars(confs)
+        lbl_pc_ref.config(text=f"PC reference model predicts: {ref_pred}" if ref_pred is not None else "")
+        txt_log.delete("1.0", tk.END)
+        txt_log.insert(tk.END, log.strip() + "\n")
+
+        if bridge.mock:
+            lbl_digit.config(text=str(pred), fg="#F9E2AF")
+            lbl_conf.config(text="MOCK: this is the PC model, not the board")
+            lbl_state.config(text="NO BOARD CONNECTED (--mock)", fg="#F9E2AF")
+            lbl_latency.config(text=f"Roundtrip: {dt_ms:4.1f} ms")
+        elif pred is None:
+            lbl_digit.config(text="?", fg="#F38BA8")
+            lbl_conf.config(text="Confidence: -- %")
+            lbl_state.config(text="NO REPLY FROM BOARD - check UART / reset", fg="#F38BA8")
+            lbl_latency.config(text=f"Waited {dt_ms:4.0f} ms")
+        else:
+            lbl_digit.config(text=str(pred), fg="#A6E3A1")
+            lbl_conf.config(text=f"Board confidence: {fpga['conf']}%")
+            lbl_state.config(text=f"FPGA HEX0 = '{pred}'", fg="#00FF88")
+            lbl_latency.config(text=f"Board compute: {fpga.get('cycles', 0):,} cycles "
+                                    f"({fpga.get('us', 0) / 1000:.2f} ms) | Roundtrip: {dt_ms:4.0f} ms")
 
     # Background worker thread for real-time live streaming
     def live_streaming_worker():
@@ -409,16 +444,29 @@ def launch_gui_drawer(bridge):
                     img_int8 = ((snapshot * 255.0) - 128.0).astype(np.int8)
                     pred, log = bridge.send_image(img_int8)
                     dt = (time.time() - t0) * 1000
-                    confs = getattr(bridge, "last_confs", None)
                     if not shutdown_event.is_set():
-                        root.after(0, update_ui_result, pred, log, confs, dt)
+                        results.put((pred, log, bridge.last_confs, dt,
+                                     bridge.last_fpga, bridge.last_ref_pred))
 
     worker_thread = threading.Thread(target=live_streaming_worker, daemon=True)
     worker_thread.start()
 
+    poll_job = [None]
+
+    def poll_results():
+        try:
+            while True:
+                update_ui_result(*results.get_nowait())
+        except queue.Empty:
+            pass
+        if not shutdown_event.is_set():
+            poll_job[0] = root.after(50, poll_results)
+
     def on_closing():
         shutdown_event.set()
         draw_event.set()
+        if poll_job[0] is not None:
+            root.after_cancel(poll_job[0])
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_closing)
@@ -429,8 +477,10 @@ def launch_gui_drawer(bridge):
     top_bar.pack(fill=tk.X)
     tk.Label(top_bar, text="⚡ RISC-V PicoRV32 + 2D Systolic Array CNN Accelerator",
              font=("Consolas", 13, "bold"), fg="#CDD6F4", bg="#1E1E2E").pack(side=tk.LEFT)
-    lbl_mode_badge = tk.Label(top_bar, text=" ● REALTIME LIVE INFERENCE ",
-                              font=("Consolas", 9, "bold"), bg="#00AA55", fg="#FFFFFF", padx=6, pady=2)
+    badge_text, badge_bg = ((" MOCK - NO BOARD ", "#D97706") if bridge.mock
+                            else (f" BOARD ON {bridge.port_name} ", "#00AA55"))
+    lbl_mode_badge = tk.Label(top_bar, text=badge_text,
+                              font=("Consolas", 9, "bold"), bg=badge_bg, fg="#FFFFFF", padx=6, pady=2)
     lbl_mode_badge.pack(side=tk.RIGHT)
 
     main_frame = tk.Frame(root, bg="#11111B", padx=12, pady=10)
@@ -504,8 +554,10 @@ def launch_gui_drawer(bridge):
     prob_frame = tk.Frame(right_col, bg="#181825", highlightthickness=1, highlightbackground="#313244", padx=8, pady=6)
     prob_frame.pack(fill=tk.X, pady=(0, 8))
 
-    tk.Label(prob_frame, text="CONFIDENCE DISTRIBUTION (0-9)", font=("Consolas", 8, "bold"),
+    tk.Label(prob_frame, text="PC REFERENCE MODEL (CNN on PC, not the board)", font=("Consolas", 8, "bold"),
              fg="#89B4FA", bg="#181825").pack(anchor="w", pady=(0, 2))
+    lbl_pc_ref = tk.Label(prob_frame, text="", font=("Consolas", 8), fg="#A6ADC8", bg="#181825")
+    lbl_pc_ref.pack(anchor="w", pady=(0, 2))
 
     bar_canvases = []
     bar_labels = []
@@ -526,6 +578,7 @@ def launch_gui_drawer(bridge):
     txt_log.pack(fill=tk.BOTH, expand=True)
     txt_log.insert(tk.END, "[*] Live Telemetry Ready.\nDraw a digit with mouse — FPGA updates instantly!\n")
 
+    poll_job[0] = root.after(50, poll_results)
     root.mainloop()
 
 
@@ -552,7 +605,11 @@ def main():
         print()
         return
 
-    bridge = FPGAUartBridge(port=args.port, baudrate=args.baud, mock=args.mock)
+    try:
+        bridge = FPGAUartBridge(port=args.port, baudrate=args.baud, mock=args.mock)
+    except RuntimeError as e:
+        print(f"[!] {e}")
+        sys.exit(1)
 
     try:
         if args.mode == "test_single":

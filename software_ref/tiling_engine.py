@@ -16,7 +16,7 @@ class SystolicTilingEngine:
     """
     Simulates the tiled execution of large GEMMs on an NxN Systolic Array.
     """
-    def __init__(self, array_size=4, max_k=16, data_width=8, acc_width=32):
+    def __init__(self, array_size=8, max_k=16, data_width=8, acc_width=32):
         self.array_size = array_size
         self.max_k = max_k
         self.data_width = data_width
@@ -164,13 +164,13 @@ if __name__ == "__main__":
     
     # Large non-power-of-2 matrix test:
     # M = 10 (filters), K = 18 (C_in*Kh*Kw), N = 25 (patches)
-    # Hardware ARRAY_SIZE = 4x4
-    M, K, N = 10, 18, 25
+    # Hardware ARRAY_SIZE = 8x8
+    M, K, N = 16, 18, 25
     A = np.random.randint(-16, 16, size=(M, K)).astype(np.int8)
     B = np.random.randint(-16, 16, size=(K, N)).astype(np.int8)
     bias = np.random.randint(-50, 50, size=(M,)).astype(np.int32)
     
-    engine = SystolicTilingEngine(array_size=4, max_k=16)
+    engine = SystolicTilingEngine(array_size=8, max_k=16)
     tiled_out, tiled_acc = engine.execute_tiled_gemm(A, B, bias=bias, shift_bits=3, bypass_relu=False)
     
     # Compute Golden Full-Matrix Multiplication

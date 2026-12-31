@@ -224,38 +224,48 @@ module systolic_gemm_axi_lite #(
             case (wr_state)
                 WR_IDLE: begin
                     s_axi_bvalid <= 1'b0;
-                    if (s_axi_awvalid && s_axi_wvalid) begin
-                        s_axi_awready <= 1'b1;
-                        s_axi_wready  <= 1'b1;
+                    if (s_axi_awvalid && s_axi_awready && s_axi_wvalid && s_axi_wready) begin
+                        // Strict Handshake Commitment: both AW & W handshakes completed simultaneously on this clock edge
                         do_write_op(s_axi_awaddr, s_axi_wdata, s_axi_wstrb);
+                        s_axi_awready <= 1'b0;
+                        s_axi_wready  <= 1'b0;
                         s_axi_bvalid  <= 1'b1;
                         s_axi_bresp   <= 2'b00;
                         wr_state      <= WR_RESP;
-                    end else if (s_axi_awvalid) begin
-                        s_axi_awready  <= 1'b1;
-                        s_axi_wready   <= 1'b0;
+                    end else if (s_axi_awvalid && s_axi_awready) begin
+                        // AW handshake completed on this clock edge; W has NOT handshaked yet
                         latched_awaddr <= s_axi_awaddr;
-                        wr_state       <= WR_WAIT_DATA;
-                    end else if (s_axi_wvalid) begin
                         s_axi_awready  <= 1'b0;
-                        s_axi_wready   <= 1'b1;
+                        s_axi_wready   <= s_axi_wvalid; // Prepare WREADY if WVALID is already asserted
+                        wr_state       <= WR_WAIT_DATA;
+                    end else if (s_axi_wvalid && s_axi_wready) begin
+                        // W handshake completed on this clock edge; AW has NOT handshaked yet
                         latched_wdata  <= s_axi_wdata;
                         latched_wstrb  <= s_axi_wstrb;
+                        s_axi_wready   <= 1'b0;
+                        s_axi_awready  <= s_axi_awvalid; // Prepare AWREADY if AWVALID is already asserted
                         wr_state       <= WR_WAIT_ADDR;
                     end else begin
-                        s_axi_awready  <= 1'b0;
-                        s_axi_wready   <= 1'b0;
+                        // No handshake completed on this clock edge; remain strictly in WR_IDLE
+                        // Generate registered ready in response to valid signals without latching data/addr
+                        s_axi_awready <= s_axi_awvalid;
+                        s_axi_wready  <= s_axi_wvalid;
+                        wr_state      <= WR_IDLE;
                     end
                 end
 
                 WR_WAIT_DATA: begin
                     s_axi_awready <= 1'b0;
-                    if (s_axi_wvalid) begin
-                        s_axi_wready <= 1'b1;
+                    if (s_axi_wvalid && s_axi_wready) begin
+                        // Strict Handshake Commitment: do_write_op executed ONLY when both WVALID && WREADY are high
                         do_write_op(latched_awaddr, s_axi_wdata, s_axi_wstrb);
+                        s_axi_wready <= 1'b0;
                         s_axi_bvalid <= 1'b1;
                         s_axi_bresp  <= 2'b00;
                         wr_state     <= WR_RESP;
+                    end else if (s_axi_wvalid) begin
+                        // Master asserted WVALID while WREADY was low: assert WREADY for next cycle, DO NOT write yet!
+                        s_axi_wready <= 1'b1;
                     end else begin
                         s_axi_wready <= 1'b0;
                     end
@@ -263,12 +273,16 @@ module systolic_gemm_axi_lite #(
 
                 WR_WAIT_ADDR: begin
                     s_axi_wready <= 1'b0;
-                    if (s_axi_awvalid) begin
-                        s_axi_awready <= 1'b1;
+                    if (s_axi_awvalid && s_axi_awready) begin
+                        // Strict Handshake Commitment: do_write_op executed ONLY when both AWVALID && AWREADY are high
                         do_write_op(s_axi_awaddr, latched_wdata, latched_wstrb);
+                        s_axi_awready <= 1'b0;
                         s_axi_bvalid  <= 1'b1;
                         s_axi_bresp   <= 2'b00;
                         wr_state      <= WR_RESP;
+                    end else if (s_axi_awvalid) begin
+                        // Master asserted AWVALID while AWREADY was low: assert AWREADY for next cycle, DO NOT write yet!
+                        s_axi_awready <= 1'b1;
                     end else begin
                         s_axi_awready <= 1'b0;
                     end

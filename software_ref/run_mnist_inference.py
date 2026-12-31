@@ -30,21 +30,24 @@ from im2col import im2col_2d
 
 def export_mnist_hardware_tile(model, img_int8, output_dir=CURRENT_DIR):
     """
-    Extracts a real 4x4 tile from the first convolution layer of an actual MNIST digit
+    Extracts a real Conv1 hardware tile from an actual MNIST digit (kernel 3x3 -> K=9)
     and exports it as .hex files for ModelSim hardware verification.
+    Matrix A: [8 filters x 9 inputs] (K=9)
+    Matrix B: [9 inputs x 8 spatial patches] (K=9)
+    Output C: [8 x 8] = 64 activations
     """
     os.makedirs(output_dir, exist_ok=True)
     
-    # 1. Extract cols from image
+    # 1. Extract cols from image via im2col (shape: [9 x 784])
     cols, _ = im2col_2d(img_int8, kernel_size=3, stride=1, padding=1)
     
-    # Extract 4x4 sub-matrix from Weight Matrix A [4 x 4] and Patches Matrix B [4 x 4]
-    # Weight Matrix A is [16 x 9], take first 4 filters, first 4 inputs
-    A_sub = model.W1_flat[:4, :4].astype(np.int8)
-    # Patches Matrix B is [9 x 784], take first 4 inputs, first 4 spatial patches
-    B_sub = cols[:4, :4].astype(np.int8)
+    # Extract sub-matrices matching hardware systolic array (8x8 tile with K=9)
+    # Weight Matrix A: take first 8 filters, all 9 kernel inputs [8 x 9]
+    A_sub = model.W1_flat[:8, :9].astype(np.int8)
+    # Patches Matrix B: take all 9 kernel inputs, first 8 spatial patches [9 x 8]
+    B_sub = cols[:9, :8].astype(np.int8)
     
-    # 2. Compute Golden Acc (INT32) and Golden Quantized Out (INT8)
+    # 2. Compute Golden Acc (INT32) [8 x 8] and Golden Quantized Out (INT8) [8 x 8]
     C_acc = np.matmul(A_sub.astype(np.int32), B_sub.astype(np.int32))
     # Apply model conv shift (8) with ReLU
     C_relu = np.maximum(0, C_acc)
@@ -56,52 +59,52 @@ def export_mnist_hardware_tile(model, img_int8, output_dir=CURRENT_DIR):
     def to_hex_32(val):
         return f"{(int(val) & 0xFFFFFFFF):08X}"
         
-    # Write Matrix A (Row-major)
+    # Write Matrix A (Row-major, 8 rows x 9 cols = 72 bytes)
     path_a = os.path.join(output_dir, "mnist_tile_a.hex")
     with open(path_a, "w") as f:
-        for r in range(4):
-            for c in range(4):
+        for r in range(8):
+            for c in range(9):
                 f.write(f"{to_hex_8(A_sub[r, c])}\n")
                 
-    # Write Matrix B (Row-major)
+    # Write Matrix B (Row-major, 9 rows x 8 cols = 72 bytes)
     path_b = os.path.join(output_dir, "mnist_tile_b.hex")
     with open(path_b, "w") as f:
-        for r in range(4):
-            for c in range(4):
+        for r in range(9):
+            for c in range(8):
                 f.write(f"{to_hex_8(B_sub[r, c])}\n")
                 
-    # Write Golden Accumulator (INT32)
+    # Write Golden Accumulator (INT32, 8 rows x 8 cols = 64 words)
     path_gold_acc = os.path.join(output_dir, "mnist_tile_gold_acc.hex")
     with open(path_gold_acc, "w") as f:
-        for r in range(4):
-            for c in range(4):
+        for r in range(8):
+            for c in range(8):
                 f.write(f"{to_hex_32(C_acc[r, c])}\n")
                 
-    # Write Golden Output (INT8)
+    # Write Golden Output (INT8, 8 rows x 8 cols = 64 bytes)
     path_gold_out = os.path.join(output_dir, "mnist_tile_gold_out.hex")
     with open(path_gold_out, "w") as f:
-        for r in range(4):
-            for c in range(4):
+        for r in range(8):
+            for c in range(8):
                 f.write(f"{to_hex_8(C_quant[r, c])}\n")
                 
     print(f"\nExported verification vectors to '{output_dir}':")
-    print(f"  - {path_a} (Weight Tile A: 4x4 INT8)")
-    print(f"  - {path_b} (Image Patch Tile B: 4x4 INT8)")
-    print(f"  - {path_gold_acc} (Golden Acc: 4x4 INT32)")
-    print(f"  - {path_gold_out} (Golden Out: 4x4 INT8)")
+    print(f"  - {path_a} (Weight Tile A: 8x9 INT8, K=9)")
+    print(f"  - {path_b} (Image Patch Tile B: 9x8 INT8, K=9)")
+    print(f"  - {path_gold_acc} (Golden Acc: 8x8 INT32, 64 elements)")
+    print(f"  - {path_gold_out} (Golden Out: 8x8 INT8, 64 elements)")
 
 
 def run_demonstration():
-    print("--- MNIST Inference & Evaluation (4x4 Systolic Array) ---")
+    print("--- MNIST Inference & Evaluation (8x8 Systolic Array) ---")
     
     # 1. Load MNIST Dataset
     print("\nLoading MNIST test set...")
     X_test, y_test = get_mnist(test_only=True)
     print(f"Loaded {len(X_test)} images ({X_test[0].shape}, INT8)")
     
-    # 2. Initialize Quantized Model with 4x4 Systolic Array
-    print("\nInitializing INT8 CNN model (4x4 PE array)...")
-    model = QuantizedMNISTNet(array_size=4)
+    # 2. Initialize Quantized Model with 8x8 Systolic Array
+    print("\nInitializing INT8 CNN model (8x8 PE array)...")
+    model = QuantizedMNISTNet(array_size=8)
     print("Architecture:")
     print("  - Conv1: 16 filters (3x3), stride=1, pad=1 -> 16x28x28")
     print(f"    Shift: {model.shift_conv}, ReLU: Enabled, Clamp: [0, 127]")
@@ -150,7 +153,7 @@ def run_demonstration():
         print(render_ascii_digit(img[0], label=f"Ground Truth = {lbl}"))
         print(f"  Prediction   : {pred_digit} [{status_str}] {bit_true_str}")
         print(f"  Confidence   : {confidences[pred_digit]*100:.1f}%")
-        print(f"  Tiles        : {metrics['total_tiles']} (4x4)")
+        print(f"  Tiles        : {metrics['total_tiles']} (8x8)")
         print(f"  Cycles       : {metrics['hw_cycles']:,} (~{metrics['hw_cycles']/50e3:.2f} ms @ 50MHz)")
         print(f"  MACs         : {metrics['mac_ops']:,}")
         

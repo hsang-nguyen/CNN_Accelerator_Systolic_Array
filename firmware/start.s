@@ -3,8 +3,8 @@
 .globl _start
 
 _start:
-    # Initialize stack pointer
-    li sp, 0x00007FF0
+    # Initialize stack pointer from linker symbol
+    la sp, __stack_top
 
     # Initialize frame pointer and global pointer
     li fp, 0

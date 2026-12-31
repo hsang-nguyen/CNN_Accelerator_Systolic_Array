@@ -210,6 +210,33 @@ set_instance_assignment -name SLEW_RATE 1 -to hex5[*]
 set_instance_assignment -name CURRENT_STRENGTH_NEW 16MA -to ledr[*]
 set_instance_assignment -name SLEW_RATE 1 -to ledr[*]
 
+# Slide Switches (SW[9:0])
+# SW[0]: 0 = Pure Software CPU, 1 = Hardware Systolic Accelerator
+# SW[1]: 1 = Concurrent Dual-Engine Live Race Mode
+set_location_assignment PIN_AB30 -to sw[0]
+set_location_assignment PIN_Y27 -to sw[1]
+set_location_assignment PIN_AB28 -to sw[2]
+set_location_assignment PIN_AC30 -to sw[3]
+set_location_assignment PIN_W25 -to sw[4]
+set_location_assignment PIN_V25 -to sw[5]
+set_location_assignment PIN_AC28 -to sw[6]
+set_location_assignment PIN_AD30 -to sw[7]
+set_location_assignment PIN_AC29 -to sw[8]
+set_location_assignment PIN_AA30 -to sw[9]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[0]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[1]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[2]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[3]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[4]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[5]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[6]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[7]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[8]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to sw[9]
+
+# Set parallel processors to 16 to suppress Warning 18236
+set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+
 # Fitter Options
 
 set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top

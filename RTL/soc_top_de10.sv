@@ -7,7 +7,7 @@
 // Features:
 // - Standardized 8x8 Systolic Array (64 PEs, 64 DSP blocks) matching unified 8x8 firmware.
 // - Scaled for Cyclone V SoC (112 DSP blocks available, 64 used = 57.1%).
-// - No LEDG on DE10-Standard (mapped to internal diagnostics & LEDR[7:2]).
+// - No LEDG on DE10-Standard: LEDR[1:0] = trap/busy, LEDR[9:2] = firmware LED register.
 // - UART: mapped to GPIO_0 header (GPIO_0[0]=TX Pin W15, GPIO_0[1]=RX Pin AK2).
 // - Clock: 50 MHz CLOCK_50 (Pin AF14).
 // - Reset: KEY[0] active-low push-button (Pin AJ4).
@@ -19,9 +19,10 @@ module soc_top_de10 #(
     parameter MEM_WORDS         = 8192,
     parameter UART_CLKS_PER_BIT = 434
 )(
-    // Clock & Reset
+    // Clock & Reset & Switches
     input  logic       clk,        // CLOCK_50[0] — 50 MHz crystal oscillator
     input  logic       rst_n,      // KEY[0] — active-low push-button reset
+    input  logic [9:0] sw,         // SW[9:0] slide switches (SW[0]: 0=Pure SW, 1=HW Accel)
 
     // UART (mapped to GPIO_0 header)
     input  logic       uart_rx,    // GPIO_0[1] — Receive from Host PC
@@ -36,53 +37,15 @@ module soc_top_de10 #(
     output logic [6:0] hex5,       // HEX5 — Tied OFF — reserved
 
     // Red LEDs (DE10-Standard has only LEDR, 10 total)
-    // Bit assignment:
-    //   LEDR[0] = trap        (CPU Error — should stay OFF = 0)
-    //   LEDR[1] = accel_busy  (Systolic Array computing)
-    //   LEDR[2] = accel_done  (Tile computation complete)
-    //   LEDR[3] = uart_rx_act (UART RX activity)
-    //   LEDR[4] = uart_tx_act (UART TX activity)
-    //   LEDR[5] = reserved (ledg[2] from soc_top)
-    //   LEDR[6] = reserved (ledg[3] from soc_top)
-    //   LEDR[7] = reserved (ledg[4] from soc_top)
-    //   LEDR[8] = heartbeat (LED blinks at ~1Hz to show clock alive)
-    //   LEDR[9] = array_size_indicator (1 = 8x8 mode, 0 = 4x4 mode)
+    //   LEDR[0]   = CPU trap            (must stay OFF)
+    //   LEDR[1]   = accelerator busy
+    //   LEDR[9:2] = firmware LED register (0x2000_000C bits [7:0])
     output logic [9:0] ledr
 );
 
-    // Internal wires for soc_top outputs
-    logic [9:0] soc_ledr;   // ledr[9:0] from soc_top (internal diagnostic)
-    logic [7:0] soc_ledg;   // ledg[7:0] from soc_top — repurposed for LEDR[7:2]
-
-    // Heartbeat counter (1 Hz blink at 50 MHz)
-    logic [25:0] hb_cnt;
-    logic        heartbeat;
-
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            hb_cnt    <= '0;
-            heartbeat <= 1'b0;
-        end else begin
-            if (hb_cnt == 26'd49_999_999) begin
-                hb_cnt    <= '0;
-                heartbeat <= ~heartbeat;
-            end else begin
-                hb_cnt <= hb_cnt + 1'b1;
-            end
-        end
-    end
-
-    // LED mapping (10 LEDR only, no LEDG on DE10-Standard)
-    assign ledr[0] = soc_ledr[0];   // CPU Trap error
-    assign ledr[1] = soc_ledr[1];   // Accelerator busy
-    assign ledr[2] = soc_ledg[0];   // Tile done (was LEDG[0] on DE1)
-    assign ledr[3] = soc_ledg[1];   // UART RX valid (was LEDG[1] on DE1)
-    assign ledr[4] = soc_ledr[2];   // Spare diagnostic from ledr
-    assign ledr[5] = soc_ledg[2];   // Spare from ledg
-    assign ledr[6] = soc_ledg[3];   // Spare from ledg
-    assign ledr[7] = soc_ledg[4];   // Spare from ledg
-    assign ledr[8] = heartbeat;     // 1 Hz heartbeat — confirms chip alive
-    assign ledr[9] = (ARRAY_SIZE == 8) ? 1'b1 : 1'b0; // Mode indicator
+    // soc_top already drives ledr[0]=trap, ledr[1]=busy, ledr[9:2]=LED register.
+    // Pass it straight through so every firmware LED pattern is visible on the board.
+    logic [7:0] soc_ledg;   // done / UART RX flags: no spare LEDs left on DE10-Standard
 
     // Unused HEX displays: blank (Active-Low: 7'b1111111 = all segments OFF)
     assign hex2 = 7'b111_1111;
@@ -101,12 +64,13 @@ module soc_top_de10 #(
     ) u_soc (
         .clk        (clk),
         .rst_n      (rst_n),
+        .sw         (sw),
         .uart_rx    (uart_rx),
         .uart_tx    (uart_tx),
         .hex0       (hex0),
         .hex1       (hex1),
-        .ledr       (soc_ledr),
+        .ledr       (ledr),
         .ledg       (soc_ledg)
-    );
+    );     
 
 endmodule

@@ -17,6 +17,7 @@ module soc_top #(
 )(
     input  logic       clk,
     input  logic       rst_n,
+    input  logic [9:0] sw,         // Slide switches SW[9:0] (SW[0]: 0=Pure SW, 1=HW Accel)
     input  logic       uart_rx,
     output logic       uart_tx,
     output logic [6:0] hex0,
@@ -403,6 +404,7 @@ module soc_top #(
         .hex_digit_1  (hex_digit_1),
         .board_leds   (board_leds),
         .rx_valid_flag(rx_valid_flag),
+        .sw           (sw),
 
         .s_axi_awaddr (s2_awaddr),
         .s_axi_awprot (s2_awprot),

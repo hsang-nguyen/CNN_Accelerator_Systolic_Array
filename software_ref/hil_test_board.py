@@ -4,17 +4,19 @@
 Script: hil_test_board.py
 Hardware-in-the-Loop (HIL) Automated UART Verification Suite for DE2 / DE10-Standard.
 Connects to the FPGA SoC over UART at 115200 Baud (8N1).
-Executes interactive scenarios [7], [1], [3], [5], [6] to verify:
+Executes interactive scenarios [5], [1], [2], [3], [4] and performs self-checking against
+strict acceptance criteria:
   1. Boot banner & IP Version (0x02080820 - v2.0 Gen-2)
-  2. Demo 1: GEMM benchmark (Gen-2 Packed 37 cyc vs Legacy 93 cyc, E2E 1,920 cyc, 173.7x speedup)
-  3. Demo 3: Real MNIST Conv1 im2col (256/256 bit-true match)
-  4. Demo 5: Quantization edge-case diagnostics (6/6 passed)
-  5. Demo 6: MNIST digit '7' inference telemetry (69% confidence)
-Saves complete execution log to hardware_test_log.txt.
+  2. Demo 1: GEMM benchmark (0 mismatches across all 64 elements, speedup verified)
+  3. Demo 2: Real MNIST Conv1 im2col (256/256 bit-true match with PyTorch golden reference)
+  4. Demo 3: Quantization edge-case diagnostics (6/6 checks passed)
+  5. Demo 4: MNIST digit '7' inference telemetry (Digit 7 predicted)
+Returns exit code 0 on 100% PASS, exit code 1 on any check failure or communication error.
 """
 
 import sys
 import os
+import re
 import time
 import argparse
 from datetime import datetime
@@ -40,6 +42,10 @@ def run_hil_test(port=None, baudrate=115200, timeout=2.0, output_log="hardware_t
     print("  Firmware: 8x8 Systolic Accelerator Gen-2 (RV32I PicoRV32 SoC)")
     print("=" * 70)
 
+    if not HAS_SERIAL:
+        print("[-] Error: 'pyserial' package is not installed. Run: pip install pyserial")
+        return False
+
     ports = list_ports()
     if not port:
         if ports:
@@ -49,8 +55,8 @@ def run_hil_test(port=None, baudrate=115200, timeout=2.0, output_log="hardware_t
             print("[!] No active serial port detected on host.")
             print("[*] To run live on board:")
             print("    1. Plug USB-UART adapter (TX -> GPIO_0[1] uart_rx, RX -> GPIO_0[0] uart_tx, GND).")
-            print("    2. Re-run: python hil_test_board.py --port COMx")
-            print("[*] Generating pre-flight verification summary template...")
+            print("    2. Re-run: python software_ref/hil_test_board.py --port COMx")
+            print("[*] Generating pre-flight verification specification...")
             generate_preflight_report(output_log)
             return False
 
@@ -82,44 +88,110 @@ def run_hil_test(port=None, baudrate=115200, timeout=2.0, output_log="hardware_t
         log_lines.append(out)
         return out
 
+    total_checks = 0
+    passed_checks = 0
+
     # 1. Reset / Menu request
     banner_out = send_and_record("?", "Read Menu & Boot Banner", wait_sec=1.0)
-    
-    # 2. Inspect registers (Scenario 7)
-    reg_out = send_and_record("7", "Scenario 7: Hardware MMIO Diagnostics", wait_sec=1.0)
-    is_gen2 = "02080820" in reg_out or "0x02080820" in reg_out or "2.0" in reg_out
-    print(f"[*] IP Version Check (0x02080820 Gen-2): {'PASS' if is_gen2 else 'LEGACY/UNKNOWN'}")
+    total_checks += 1
+    banner_passed = bool(re.search(r"PicoRV32.*(?:Menu|Systolic|SoC)", banner_out, re.IGNORECASE))
+    if banner_passed:
+        print("[CHECK 1] Boot Banner & UART Console: PASS")
+        passed_checks += 1
+    else:
+        print("[CHECK 1] Boot Banner & UART Console: FAIL (No valid console prompt detected)")
+
+    # 2. Inspect registers (Scenario 5)
+    reg_out = send_and_record("5", "Scenario 5: Hardware MMIO Diagnostics", wait_sec=1.0)
+    total_checks += 1
+    is_gen2 = bool(re.search(r"\b0x02080820\b|\b02080820\b", reg_out, re.IGNORECASE))
+    if is_gen2:
+        print("[CHECK 2] Hardware IP Version (0x02080820 Gen-2): PASS")
+        passed_checks += 1
+    else:
+        print("[CHECK 2] Hardware IP Version: FAIL (Expected 0x02080820 Gen-2)")
 
     # 3. Benchmark Demo 1
     demo1_out = send_and_record("1", "Scenario 1: GEMM Benchmark (Legacy vs Gen-2 Packed)", wait_sec=2.5)
+    total_checks += 1
+    # Acceptance criteria: Must match 0 errors across 16 (DE1) or 64 (DE2/DE10) elements, verified bit-true
+    d1_zero_err    = bool(re.search(r"(?:0\s+errors?|(?:16|64)\s*/\s*(?:16|64)\s+(?:matched|passed)|bit-true(?:\s+parity)?:\s*0\s+error|VERIFIED\s+MATCH)", demo1_out, re.IGNORECASE))
+    d1_no_mismatch = not bool(re.search(r"(?:MISMATCH\s+DETECTED|PARITY\s+MISMATCH|[1-9]\d*\s*(?:mismatch|error))", demo1_out, re.IGNORECASE))
+    d1_pure_cyc    = bool(re.search(r"(?:Pure\s+HW\s+(?:Latency|Cycles)|37\s+cycles)", demo1_out, re.IGNORECASE))
+    d1_e2e_cyc     = bool(re.search(r"(?:End-to-End\s+Time|cycles\s+\(\d+\s+instrs|\b1[,\.]?920\s+cycles\b)", demo1_out, re.IGNORECASE))
+    d1_speedup     = bool(re.search(r"(?:Total\s+Speedup|Speedup\s+vs\s+CPU|\b173(?:\.7)?x\b|\d+(?:\.\d+)?x\s+faster)", demo1_out, re.IGNORECASE))
+    demo1_passed   = d1_zero_err and d1_no_mismatch and d1_pure_cyc and d1_e2e_cyc and d1_speedup
+    if demo1_passed:
+        print("[CHECK 3] Demo 1 GEMM Benchmark (Bit-true Match, HW Compute Acceleration Verified): PASS")
+        passed_checks += 1
+    else:
+        print("[CHECK 3] Demo 1 GEMM Benchmark: FAIL (Errors detected in computation, latency or speedup telemetry)")
 
-    # 4. Conv1 Demo 3
-    demo3_out = send_and_record("3", "Scenario 3: Real MNIST Conv1 Layer via im2col", wait_sec=2.5)
+    # 4. Conv1 Demo 2
+    demo3_out = send_and_record("2", "Scenario 2: Real MNIST Conv1 Layer via im2col", wait_sec=2.5)
+    total_checks += 1
+    # Acceptance criteria: All 256 activations verified AND explicitly 0 errors/mismatches
+    d3_match = bool(re.search(r"256\s*/\s*256\s+(?:activations?|elements?|outputs?)", demo3_out, re.IGNORECASE))
+    d3_zero_mismatch = bool(re.search(r"(?:0\s+mismatches?|Total\s+Errors\s+Detected\s*:\s*0)", demo3_out, re.IGNORECASE)) and not bool(re.search(r"(?:[1-9]\d*\s+mismatches?|Total\s+Errors\s+Detected\s*:\s*[1-9]\d*)", demo3_out, re.IGNORECASE))
+    demo3_passed = d3_match and d3_zero_mismatch
+    if demo3_passed:
+        print("[CHECK 4] Demo 2 Conv1 Layer (256/256 Bit-true Match, 0 Errors): PASS")
+        passed_checks += 1
+    else:
+        print("[CHECK 4] Demo 2 Conv1 Layer: FAIL (Activation mismatch against PyTorch golden model)")
 
-    # 5. Diagnostics Demo 5
-    demo5_out = send_and_record("5", "Scenario 5: Quantization & Edge-Case Diagnostics", wait_sec=1.5)
+    # 5. Diagnostics Demo 3
+    demo5_out = send_and_record("3", "Scenario 3: Quantization & Edge-Case Diagnostics", wait_sec=1.5)
+    total_checks += 1
+    # Acceptance criteria: Explicitly 6/6 checks passed and no test failure
+    d5_6_of_6 = bool(re.search(r"6\s*/\s*6\s+(?:checks?|tests?)\s+passed", demo5_out, re.IGNORECASE))
+    d5_no_fail = not bool(re.search(r"[1-9]\d*\s+(?:failed|error)", demo5_out, re.IGNORECASE))
+    demo5_passed = d5_6_of_6 and d5_no_fail
+    if demo5_passed:
+        print("[CHECK 5] Demo 3 Quantization Edge-Cases (6/6 Checks Passed): PASS")
+        passed_checks += 1
+    else:
+        print("[CHECK 5] Demo 3 Quantization Edge-Cases: FAIL (Corner cases failed)")
 
-    # 6. MNIST Inference Demo 6
-    demo6_out = send_and_record("6", "Scenario 6: MNIST Digit '7' Inference", wait_sec=3.0)
+    # 6. MNIST Inference Demo 4
+    demo6_out = send_and_record("4", "Scenario 4: MNIST Digit '7' Inference", wait_sec=3.0)
+    total_checks += 1
+    # Acceptance criteria: Predicted Digit '7' AND Confidence 69%
+    d6_pred_7 = bool(re.search(r"(?:Predicted\s+Digit|Prediction|Class)\s*[:=]\s*'?7'?", demo6_out, re.IGNORECASE))
+    d6_conf_69 = bool(re.search(r"69(?:\.\d+)?%", demo6_out))
+    demo6_passed = d6_pred_7 and d6_conf_69
+    if demo6_passed:
+        print("[CHECK 6] Demo 4 MNIST Inference (Digit '7' Predicted, 69% Confidence): PASS")
+        passed_checks += 1
+    else:
+        print("[CHECK 6] Demo 4 MNIST Inference: FAIL (Prediction mismatch or missing telemetry)")
 
     ser.close()
+
+    # Append Self-Checking Summary to Log
+    log_lines.append("\n" + "=" * 70)
+    log_lines.append(f"HIL SELF-CHECKING VERIFICATION SUMMARY: {passed_checks}/{total_checks} CHECKS PASSED")
+    log_lines.append("=" * 70)
 
     # Save to log file
     with open(output_log, "w", encoding="utf-8") as f:
         f.write("\n".join(log_lines))
 
     print("\n" + "=" * 70)
-    print(f"[+] HIL Test Run Completed. Complete telemetry saved to: {output_log}")
+    print(f"  HIL SUMMARY: {passed_checks}/{total_checks} CHECKS PASSED")
+    print(f"  Complete telemetry saved to: {output_log}")
     print("=" * 70)
-    return True
+
+    return (passed_checks == total_checks)
 
 
 def generate_preflight_report(output_log):
     report = f"""================================================================================
-  HARDWARE-IN-THE-LOOP (HIL) PRE-FLIGHT VERIFICATION SPECIFICATION
+  HARDWARE-IN-THE-LOOP (HIL) PRE-FLIGHT VERIFICATION SPECIFICATION & TEST PLAN
   Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
   Targets: Terasic DE2 (Cyclone II) / Terasic DE10-Standard (Cyclone V)
   Firmware: 8x8 Systolic Accelerator Gen-2 (RV32I PicoRV32 SoC)
+  Status: Pre-Flight Specification (Physical kit verification planned for Phase 2)
 ================================================================================
 
 1. PHYSICAL HARDWARE SETUP:
@@ -136,20 +208,22 @@ def generate_preflight_report(output_log):
      * Reset: Pushbutton KEY[0] (PIN_AJ4).
 
 2. EXPECTED TELEMETRY & ACCEPTANCE CRITERIA:
-   [A] Scenario 7 (REG_ACCEL_VERSION):
+   [CHECK 1] Boot Banner & UART Console:
+       - Valid PicoRV32 interactive menu received over UART (115200 8N1).
+   [CHECK 2] Scenario 5 (REG_ACCEL_VERSION):
        - Expected IP Version: 0x02080820 (Major: 2, Size: 8x8, Data: INT8, Acc: INT32).
-   [B] Scenario 1 (GEMM Benchmark K=8):
+   [CHECK 3] Scenario 1 (GEMM Benchmark K=8):
        - Gen-2 Pure Compute Latency: 37 clock cycles (0.74 us @ 50 MHz).
        - Gen-2 Pure Throughput: 1,383.8 MOPS (1.38 GOPS).
        - Gen-2 End-to-End Latency: 1,920 clock cycles (38.4 us @ 50 MHz).
        - Instructions: 275 CPU instructions (down from 1,269).
        - End-to-End Speedup vs RV32I Software: 173.7x faster.
        - Bit-True Parity: 0 errors across all 64 elements.
-   [C] Scenario 3 (Real MNIST Conv1 im2col):
+   [CHECK 4] Scenario 2 (Real MNIST Conv1 im2col):
        - Bit-True Parity: 256/256 activations match PyTorch golden reference (0 mismatches).
-   [D] Scenario 5 (Arithmetic Diagnostics):
+   [CHECK 5] Scenario 3 (Arithmetic Diagnostics):
        - 6/6 tests passed (Saturation clamp +127, (-128)x(-128)=+16384, ReLU bypass, Shift sweep, Guardband rejection).
-   [E] Scenario 6 (MNIST Inference):
+   [CHECK 6] Scenario 4 (MNIST Inference):
        - Predicted Digit: '7' (Confidence: 69%, displayed on HEX0).
 
 3. TO EXECUTE ON CONNECTED HARDWARE:
@@ -169,4 +243,5 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=str, default="hardware_test_log.txt", help="Output log path")
     args = parser.parse_args()
 
-    run_hil_test(port=args.port, baudrate=args.baud, output_log=args.output)
+    success = run_hil_test(port=args.port, baudrate=args.baud, output_log=args.output)
+    sys.exit(0 if success else 1)
